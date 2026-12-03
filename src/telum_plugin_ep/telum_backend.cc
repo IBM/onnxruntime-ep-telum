@@ -20,6 +20,17 @@
 
 #include "telum_profile.h"
 
+#ifdef RETURN_IF_ERROR
+#undef RETURN_IF_ERROR
+#endif
+#define RETURN_IF_ERROR(fn) \
+  do { \
+    OrtStatus* _st = (fn); \
+    if (_st != nullptr) { \
+      return _st; \
+    } \
+  } while (0)
+
 namespace {
 
 constexpr const char* kTelumBackendKindZdnn = "zdnn";
@@ -92,9 +103,25 @@ constexpr int kZdnnOk = 0;
 constexpr uint32_t kZdnnLayout1D = 0;   // ZDNN_1D
 constexpr uint32_t kZdnnLayout2D = 1;   // ZDNN_2D
 constexpr uint32_t kZdnnLayout2DS = 2;  // ZDNN_2DS
+constexpr uint32_t kZdnnLayout3D = 3;   // ZDNN_3D
 constexpr uint32_t kZdnnLayout3DS = 4;  // ZDNN_3DS
+constexpr uint32_t kZdnnLayout4D = 6;   // ZDNN_4D
 constexpr uint32_t kZdnnLayoutNhwc = 8; // ZDNN_NHWC
-constexpr uint32_t kZdnnTypeFp32 = 255; // FP32
+constexpr uint32_t kZdnnLayoutHwck = 11; // ZDNN_HWCK
+
+constexpr uint32_t kZdnnTypeDlfloat16 = 0; // ZDNN_DLFLOAT16
+constexpr uint32_t kZdnnTypeInt8 = 251;    // INT8
+constexpr uint32_t kZdnnTypeBfloat = 253;  // BFLOAT
+constexpr uint32_t kZdnnTypeFp16 = 254;    // FP16
+constexpr uint32_t kZdnnTypeFp32 = 255;    // FP32
+
+constexpr uint32_t kQuantizedDlfloat16 = 0; // QUANTIZED_DLFLOAT16
+constexpr uint32_t kQuantizedInt8 = 1;      // QUANTIZED_INT8
+constexpr uint32_t kQuantizedWeightsInt8 = 2; // QUANTIZED_WEIGHTS_INT8
+
+constexpr int kParmBlkFormat0 = 0; // NNPA_PARMBLKFORMAT_0
+constexpr int kParmBlkFormat1 = 1; // NNPA_PARMBLKFORMAT_1 (z17 / Telum II)
+
 constexpr int kMatmulOpAddition = 0;    // MATMUL_OP_ADDITION
 constexpr int kMatmulBcastOpAddition = 0;  // MATMUL_BCAST_OP_ADDITION
 constexpr int kSoftmaxActNone = 0;      // SOFTMAX_ACT_NONE
@@ -112,10 +139,15 @@ constexpr int kNnpaSqrt = 34;           // NNPA_SQRT
 constexpr int kNnpaRelu = 49;           // NNPA_RELU
 constexpr int kNnpaTanh = 50;           // NNPA_TANH
 constexpr int kNnpaSigmoid = 51;        // NNPA_SIGMOID
-constexpr int kNnpaGelu = 53;           // NNPA_GELU
 constexpr int kNnpaSoftmax = 52;        // NNPA_SOFTMAX
+constexpr int kNnpaGelu = 53;           // NNPA_GELU
 constexpr int kNnpaMoments = 65;        // NNPA_MOMENTS
 constexpr int kNnpaLayernorm = 66;      // NNPA_LAYERNORM
+constexpr int kNnpaMaxpool2d = 80;      // NNPA_MAXPOOL2D
+constexpr int kNnpaAvgpool2d = 81;      // NNPA_AVGPOOL2D
+constexpr int kNnpaLstmAct = 96;        // NNPA_LSTMACT
+constexpr int kNnpaGruAct = 97;         // NNPA_GRUACT
+constexpr int kNnpaConvolution = 112;   // NNPA_CONVOLUTION
 constexpr int kNnpaMatmulOp = 113;      // NNPA_MATMUL_OP
 constexpr int kNnpaMatmulOpBcast23 = 114; // NNPA_MATMUL_OP_BCAST23
 constexpr int kNnpaMatmulOpBcast1 = 115;  // NNPA_MATMUL_OP_BCAST1
@@ -145,14 +177,19 @@ struct ZdnnZTensor {
 using ZdnnInitFn = void (*)();
 using ZdnnIsNnpaInstalledFn = bool (*)();
 using ZdnnIsNnpaFunctionInstalledFn = bool (*)(int, ...);
+using ZdnnIsNnpaParmblkFmtInstalledFn = bool (*)(int, ...);
 using ZdnnGetStatusMessageFn = const char* (*)(int);
 using ZdnnGetNnpaMaxDimIdxSizeFn = uint32_t (*)();
+using ZdnnGetSizeZTensorFn = uint64_t (*)(const ZdnnTensorDesc*);
 using ZdnnInitPreTransformedDescFn = void (*)(uint32_t, uint32_t, ZdnnTensorDesc*, ...);
 using ZdnnGenerateTransformedDescFn = int (*)(const ZdnnTensorDesc*, ZdnnTensorDesc*);
+using ZdnnGenerateQuantizedTransformedDescFn = int (*)(const ZdnnTensorDesc*, uint32_t, ZdnnTensorDesc*);
 using ZdnnInitZTensorFn = void (*)(ZdnnTensorDesc*, ZdnnTensorDesc*, ZdnnZTensor*);
+using ZdnnInitQuantizedZTensorFn = void (*)(ZdnnTensorDesc*, ZdnnTensorDesc*, float, float, ZdnnZTensor*);
 using ZdnnAllocHelperZTensorFn = int (*)(ZdnnZTensor*);
 using ZdnnFreeZTensorBufferFn = int (*)(const ZdnnZTensor*);
 using ZdnnTransformZTensorFn = int (*)(ZdnnZTensor*, ...);
+using ZdnnTransformQuantizedZTensorFn = int (*)(ZdnnZTensor*, bool, int8_t, int8_t, const void*);
 using ZdnnTransformOrigTensorFn = int (*)(const ZdnnZTensor*, void*);
 using ZdnnBinaryFn = int (*)(const ZdnnZTensor*, const ZdnnZTensor*, ZdnnZTensor*);
 using ZdnnUnaryFn = int (*)(const ZdnnZTensor*, ZdnnZTensor*);
@@ -165,6 +202,11 @@ using ZdnnMatmulOpFn = int (*)(const ZdnnZTensor*, const ZdnnZTensor*, const Zdn
 using ZdnnMatmulBcastOpFn = int (*)(const ZdnnZTensor*, const ZdnnZTensor*, const ZdnnZTensor*, int, ZdnnZTensor*);
 using ZdnnMatmulTransposeOpFn = int (*)(const ZdnnZTensor*, const ZdnnZTensor*, const ZdnnZTensor*, bool, bool, int,
                                         ZdnnZTensor*);
+using ZdnnQuantizedMatmulOpFn = int (*)(const ZdnnZTensor*, const ZdnnZTensor*, const ZdnnZTensor*,
+                                       int, int8_t, int8_t, bool, bool, bool, const void*, ZdnnZTensor*);
+using ZdnnConv2dFn = int (*)(const ZdnnZTensor*, const ZdnnZTensor*, const ZdnnZTensor*,
+                             int, uint32_t, uint32_t, int, const void*, ZdnnZTensor*);
+using ZdnnPool2dFn = int (*)(const ZdnnZTensor*, int, uint32_t, uint32_t, uint32_t, uint32_t, ZdnnZTensor*);
 
 struct ZdnnDynApi final {
   void* handle{};
@@ -172,14 +214,19 @@ struct ZdnnDynApi final {
   ZdnnInitFn init{};
   ZdnnIsNnpaInstalledFn is_nnpa_installed{};
   ZdnnIsNnpaFunctionInstalledFn is_nnpa_function_installed{};
+  ZdnnIsNnpaParmblkFmtInstalledFn is_nnpa_parmblk_fmt_installed{};
   ZdnnGetStatusMessageFn get_status_message{};
   ZdnnGetNnpaMaxDimIdxSizeFn get_nnpa_max_dim_idx_size{};
+  ZdnnGetSizeZTensorFn getsize_ztensor{};
   ZdnnInitPreTransformedDescFn init_pre_transformed_desc{};
   ZdnnGenerateTransformedDescFn generate_transformed_desc{};
+  ZdnnGenerateQuantizedTransformedDescFn generate_quantized_transformed_desc{};
   ZdnnInitZTensorFn init_ztensor{};
+  ZdnnInitQuantizedZTensorFn init_quantized_ztensor{};
   ZdnnAllocHelperZTensorFn allochelper_ztensor{};
   ZdnnFreeZTensorBufferFn free_ztensor_buffer{};
   ZdnnTransformZTensorFn transform_ztensor{};
+  ZdnnTransformQuantizedZTensorFn transform_quantized_ztensor{};
   ZdnnTransformOrigTensorFn transform_origtensor{};
 
   ZdnnBinaryFn add{};
@@ -202,6 +249,10 @@ struct ZdnnDynApi final {
   ZdnnMatmulOpFn matmul_op{};
   ZdnnMatmulBcastOpFn matmul_bcast_op{};
   ZdnnMatmulTransposeOpFn matmul_transpose_op{};
+  ZdnnQuantizedMatmulOpFn quantized_matmul_op{};
+  ZdnnConv2dFn conv2d{};
+  ZdnnPool2dFn avgpool2d{};
+  ZdnnPool2dFn maxpool2d{};
 
   bool IsLoaded() const noexcept { return handle != nullptr; }
 };
@@ -216,7 +267,34 @@ const ZdnnDynApi& GetZdnnApi() noexcept {
   static const ZdnnDynApi api = []() {
     ZdnnDynApi a{};
 
-    a.handle = ::dlopen("libzdnn.so", RTLD_NOW | RTLD_LOCAL);
+    const char* env_path = std::getenv("ZDNN_LIB_PATH");
+    const char* env_dir = std::getenv("ZDNN_LIB_DIR");
+    std::string env_candidate;
+    if (env_dir != nullptr && env_dir[0] != '\0') {
+      env_candidate = std::string(env_dir) + "/libzdnn.so";
+    }
+
+    const char* candidates[] = {
+      env_path,
+      env_candidate.empty() ? nullptr : env_candidate.c_str(),
+      "libzdnn.so",
+      "/usr/local/lib/libzdnn.so",
+      "/usr/local/lib64/libzdnn.so",
+      "/usr/lib64/libzdnn.so",
+      "/usr/lib/libzdnn.so",
+      "libzdnn.so.0",
+      "/usr/local/lib/libzdnn.so.0"
+    };
+
+    for (const char* path : candidates) {
+      if (path != nullptr && path[0] != '\0') {
+        a.handle = ::dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (a.handle != nullptr) {
+          break;
+        }
+      }
+    }
+
     if (a.handle == nullptr) {
       return a;
     }
@@ -224,14 +302,19 @@ const ZdnnDynApi& GetZdnnApi() noexcept {
     LoadZdnnSymbol(a.handle, "zdnn_init", a.init);
     LoadZdnnSymbol(a.handle, "zdnn_is_nnpa_installed", a.is_nnpa_installed);
     LoadZdnnSymbol(a.handle, "zdnn_is_nnpa_function_installed", a.is_nnpa_function_installed);
+    LoadZdnnSymbol(a.handle, "zdnn_is_nnpa_parmblk_fmt_installed", a.is_nnpa_parmblk_fmt_installed);
     LoadZdnnSymbol(a.handle, "zdnn_get_status_message", a.get_status_message);
     LoadZdnnSymbol(a.handle, "zdnn_get_nnpa_max_dim_idx_size", a.get_nnpa_max_dim_idx_size);
+    LoadZdnnSymbol(a.handle, "zdnn_getsize_ztensor", a.getsize_ztensor);
     LoadZdnnSymbol(a.handle, "zdnn_init_pre_transformed_desc", a.init_pre_transformed_desc);
     LoadZdnnSymbol(a.handle, "zdnn_generate_transformed_desc", a.generate_transformed_desc);
+    LoadZdnnSymbol(a.handle, "zdnn_generate_quantized_transformed_desc", a.generate_quantized_transformed_desc);
     LoadZdnnSymbol(a.handle, "zdnn_init_ztensor", a.init_ztensor);
+    LoadZdnnSymbol(a.handle, "zdnn_init_quantized_ztensor", a.init_quantized_ztensor);
     LoadZdnnSymbol(a.handle, "zdnn_allochelper_ztensor", a.allochelper_ztensor);
     LoadZdnnSymbol(a.handle, "zdnn_free_ztensor_buffer", a.free_ztensor_buffer);
     LoadZdnnSymbol(a.handle, "zdnn_transform_ztensor", a.transform_ztensor);
+    LoadZdnnSymbol(a.handle, "zdnn_transform_quantized_ztensor", a.transform_quantized_ztensor);
     LoadZdnnSymbol(a.handle, "zdnn_transform_origtensor", a.transform_origtensor);
 
     LoadZdnnSymbol(a.handle, "zdnn_add", a.add);
@@ -254,6 +337,10 @@ const ZdnnDynApi& GetZdnnApi() noexcept {
     LoadZdnnSymbol(a.handle, "zdnn_matmul_op", a.matmul_op);
     LoadZdnnSymbol(a.handle, "zdnn_matmul_bcast_op", a.matmul_bcast_op);
     LoadZdnnSymbol(a.handle, "zdnn_matmul_transpose_op", a.matmul_transpose_op);
+    LoadZdnnSymbol(a.handle, "zdnn_quantized_matmul_op", a.quantized_matmul_op);
+    LoadZdnnSymbol(a.handle, "zdnn_conv2d", a.conv2d);
+    LoadZdnnSymbol(a.handle, "zdnn_avgpool2d", a.avgpool2d);
+    LoadZdnnSymbol(a.handle, "zdnn_maxpool2d", a.maxpool2d);
 
     const bool ok = a.init && a.is_nnpa_installed && a.is_nnpa_function_installed &&
                     a.get_status_message && a.get_nnpa_max_dim_idx_size &&
@@ -294,6 +381,11 @@ class ZdnnTelumBackend final : public TelumBackend {
 
     max_dim_idx_size_ = zdnn_.get_nnpa_max_dim_idx_size();
 
+    if (zdnn_.is_nnpa_parmblk_fmt_installed) {
+      has_parmblkformat_0_ = zdnn_.is_nnpa_parmblk_fmt_installed(1, kParmBlkFormat0);
+      has_parmblkformat_1_ = zdnn_.is_nnpa_parmblk_fmt_installed(1, kParmBlkFormat1);
+    }
+
     supports_add_ = IsNnpaFunctionInstalled(kNnpaAdd);
     supports_sub_ = IsNnpaFunctionInstalled(kNnpaSub);
     supports_mul_ = IsNnpaFunctionInstalled(kNnpaMul);
@@ -312,6 +404,16 @@ class ZdnnTelumBackend final : public TelumBackend {
     supports_matmul_ = IsNnpaFunctionInstalled(kNnpaMatmulOp) ||
                        IsNnpaFunctionInstalled(kNnpaMatmulOpBcast23) ||
                        IsNnpaFunctionInstalled(kNnpaMatmulOpBcast1);
+
+    supports_quantized_matmul_ = (zdnn_.quantized_matmul_op != nullptr &&
+                                  zdnn_.generate_quantized_transformed_desc != nullptr &&
+                                  zdnn_.init_quantized_ztensor != nullptr &&
+                                  zdnn_.transform_quantized_ztensor != nullptr &&
+                                  supports_matmul_);
+    supports_conv2d_ = (zdnn_.conv2d != nullptr && IsNnpaFunctionInstalled(kNnpaConvolution));
+    supports_maxpool_ = (zdnn_.maxpool2d != nullptr && IsNnpaFunctionInstalled(kNnpaMaxpool2d));
+    supports_avgpool_ = (zdnn_.avgpool2d != nullptr && IsNnpaFunctionInstalled(kNnpaAvgpool2d));
+    supports_attention_ = supports_matmul_ && supports_softmax_ && supports_add_;
 
     runtime_ready_ = supports_add_ || supports_sub_ || supports_mul_ || supports_div_ ||
                      supports_min_ || supports_max_ || supports_relu_ || supports_gelu_ ||
@@ -333,6 +435,9 @@ class ZdnnTelumBackend final : public TelumBackend {
   std::string RuntimeStatusMessage() const override { return reason_; }
 
   uint32_t MaxDimIdxSize() const noexcept override { return max_dim_idx_size_; }
+
+  bool HasParmBlkFormat0() const noexcept override { return has_parmblkformat_0_; }
+  bool HasParmBlkFormat1() const noexcept override { return has_parmblkformat_1_; }
 
   bool SupportsMul() const noexcept override { return supports_mul_; }
 
@@ -371,6 +476,17 @@ class ZdnnTelumBackend final : public TelumBackend {
       case telum::OpKind::kMatMul:
       case telum::OpKind::kGemm:
         return supports_matmul_;
+      case telum::OpKind::kMatMulInteger:
+      case telum::OpKind::kQLinearMatMul:
+        return supports_quantized_matmul_ || supports_matmul_;
+      case telum::OpKind::kAttention:
+        return supports_attention_;
+      case telum::OpKind::kConv:
+        return supports_conv2d_;
+      case telum::OpKind::kMaxPool:
+        return supports_maxpool_;
+      case telum::OpKind::kAveragePool:
+        return supports_avgpool_;
       default:
         return false;
     }
@@ -728,6 +844,349 @@ class ZdnnTelumBackend final : public TelumBackend {
     return RunMatMul(request.input_a.data(), request.input_b.data(), bias.data(), request.output.data(),
                      static_cast<uint32_t>(m), static_cast<uint32_t>(k), static_cast<uint32_t>(n),
                      request.trans_a, request.trans_b);
+  }
+
+  OrtStatus* QuantizedMatMul(const TelumQuantizedMatMulRequest& request) noexcept override {
+    if (!supports_quantized_matmul_) {
+      const std::string msg = "zDNN backend cannot execute QuantizedMatMul: " + reason_;
+      return api_.CreateStatus(ORT_FAIL, msg.c_str());
+    }
+
+    if (request.a_shape.size() < 2 || request.b_shape.size() < 2) {
+      return api_.CreateStatus(ORT_INVALID_ARGUMENT, "zDNN QuantizedMatMul requires rank >= 2");
+    }
+
+    const int64_t m = request.a_shape[request.a_shape.size() - 2];
+    const int64_t k = request.a_shape[request.a_shape.size() - 1];
+    const int64_t n = request.b_shape[request.b_shape.size() - 1];
+
+    if (m <= 0 || k <= 0 || n <= 0) {
+      return api_.CreateStatus(ORT_INVALID_ARGUMENT, "zDNN QuantizedMatMul requires positive dimensions");
+    }
+
+    // Dynamic input quantization with residual error for high precision (similar to llama.cpp/ggml-zdnn)
+    std::vector<int8_t> input_q(2 * m * k, 0);
+    std::vector<float> input_scales(m, 1.0f);
+
+    if (!request.is_input_a_quantized) {
+      for (int64_t row = 0; row < m; ++row) {
+        float amax = 0.0f;
+        const float* row_data = request.input_a.data() + row * k;
+        for (int64_t col = 0; col < k; ++col) {
+          amax = std::max(amax, std::abs(row_data[col]));
+        }
+        const float d = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+        const float id = 1.0f / d;
+        const float id_res = 254.0f * id;
+        input_scales[row] = d;
+
+        int8_t* q_row = input_q.data() + row * k;
+        int8_t* r_row = input_q.data() + (m + row) * k;
+
+        for (int64_t col = 0; col < k; ++col) {
+          const float v = std::round(row_data[col] * id);
+          q_row[col] = static_cast<int8_t>(std::clamp(v, -127.0f, 127.0f));
+          r_row[col] = static_cast<int8_t>(std::clamp(std::round((row_data[col] - v * d) * id_res), -127.0f, 127.0f));
+        }
+      }
+    }
+
+    ZdnnTensorDesc pre_a_desc{}, tfm_a_desc{};
+    ZdnnZTensor z_a{};
+    zdnn_.init_pre_transformed_desc(kZdnnLayout3DS, kZdnnTypeInt8, &pre_a_desc, 2, static_cast<uint32_t>(m), static_cast<uint32_t>(k));
+    int st = zdnn_.generate_quantized_transformed_desc(&pre_a_desc, kQuantizedInt8, &tfm_a_desc);
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_generate_quantized_transformed_desc(A) failed");
+
+    zdnn_.init_quantized_ztensor(&pre_a_desc, &tfm_a_desc, 1.0f, 0.0f, &z_a);
+    st = zdnn_.allochelper_ztensor(&z_a);
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_allochelper_ztensor(A) failed");
+
+    st = zdnn_.transform_quantized_ztensor(&z_a, false, -127, 127, input_q.data());
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_transform_quantized_ztensor(A) failed");
+    }
+
+    // Weight tensor B
+    std::vector<int8_t> weight_q;
+    std::vector<float> weight_scales;
+    const int8_t* b_quant_ptr = request.input_b_quant.data();
+
+    if (!request.is_input_b_quantized && !request.input_b.empty()) {
+      weight_q.resize(k * n, 0);
+      weight_scales.resize(n, 1.0f);
+      for (int64_t col = 0; col < n; ++col) {
+        float amax = 0.0f;
+        for (int64_t row = 0; row < k; ++row) {
+          amax = std::max(amax, std::abs(request.input_b[row * n + col]));
+        }
+        const float d = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+        const float id = 1.0f / d;
+        weight_scales[col] = d;
+        for (int64_t row = 0; row < k; ++row) {
+          float v = std::round(request.input_b[row * n + col] * id);
+          weight_q[row * n + col] = static_cast<int8_t>(std::clamp(v, -127.0f, 127.0f));
+        }
+      }
+      b_quant_ptr = weight_q.data();
+    }
+
+    ZdnnTensorDesc pre_b_desc{}, tfm_b_desc{};
+    ZdnnZTensor z_b{};
+    zdnn_.init_pre_transformed_desc(kZdnnLayout2D, kZdnnTypeInt8, &pre_b_desc, static_cast<uint32_t>(k), static_cast<uint32_t>(n));
+    st = zdnn_.generate_quantized_transformed_desc(&pre_b_desc, kQuantizedWeightsInt8, &tfm_b_desc);
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_generate_quantized_transformed_desc(B) failed");
+    }
+
+    zdnn_.init_quantized_ztensor(&pre_b_desc, &tfm_b_desc, 1.0f, 0.0f, &z_b);
+    st = zdnn_.allochelper_ztensor(&z_b);
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_allochelper_ztensor(B) failed");
+    }
+
+    st = zdnn_.transform_quantized_ztensor(&z_b, false, -127, 127, b_quant_ptr);
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      zdnn_.free_ztensor_buffer(&z_b);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_transform_quantized_ztensor(B) failed");
+    }
+
+    // Zero bias
+    std::vector<float> zero_bias(n, 0.0f);
+    OwnedZTensor z_c(&zdnn_);
+    RETURN_IF_ERROR(InitTensor1D(static_cast<uint32_t>(n), z_c));
+    z_c.ztensor.is_transformed = false;
+    st = zdnn_.transform_ztensor(&z_c.ztensor, zero_bias.data());
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      zdnn_.free_ztensor_buffer(&z_b);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_transform_ztensor(Bias) failed");
+    }
+
+    // Output tensor Y (DLFLOAT16, 2-stack)
+    ZdnnTensorDesc pre_y_desc{}, tfm_y_desc{};
+    ZdnnZTensor z_y{};
+    zdnn_.init_pre_transformed_desc(kZdnnLayout3DS, kZdnnTypeFp32, &pre_y_desc, 2, static_cast<uint32_t>(m), static_cast<uint32_t>(n));
+    st = zdnn_.generate_quantized_transformed_desc(&pre_y_desc, kQuantizedDlfloat16, &tfm_y_desc);
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      zdnn_.free_ztensor_buffer(&z_b);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_generate_quantized_transformed_desc(Y) failed");
+    }
+
+    zdnn_.init_quantized_ztensor(&pre_y_desc, &tfm_y_desc, 1.0f, 0.0f, &z_y);
+    st = zdnn_.allochelper_ztensor(&z_y);
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      zdnn_.free_ztensor_buffer(&z_b);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_allochelper_ztensor(Y) failed");
+    }
+
+    st = zdnn_.quantized_matmul_op(&z_a, &z_b, &z_c.ztensor,
+                                   static_cast<int>(kMatmulOpAddition), -127, 127,
+                                   true, false, true, nullptr, &z_y);
+    if (st != kZdnnOk) {
+      zdnn_.free_ztensor_buffer(&z_a);
+      zdnn_.free_ztensor_buffer(&z_b);
+      zdnn_.free_ztensor_buffer(&z_y);
+      return api_.CreateStatus(ORT_FAIL, "zdnn_quantized_matmul_op failed");
+    }
+
+    // Read back results and combine main and residual stacks
+    std::vector<float> partial(2 * m * n, 0.0f);
+    st = zdnn_.transform_origtensor(&z_y, partial.data());
+    zdnn_.free_ztensor_buffer(&z_a);
+    zdnn_.free_ztensor_buffer(&z_b);
+    zdnn_.free_ztensor_buffer(&z_y);
+
+    if (st != kZdnnOk) {
+      return api_.CreateStatus(ORT_FAIL, "zdnn_transform_origtensor(Y) failed");
+    }
+
+    const float* scale_b_ptr = request.scale_b.empty() ? (weight_scales.empty() ? nullptr : weight_scales.data()) : request.scale_b.data();
+    for (int64_t row = 0; row < m; ++row) {
+      const float sa = input_scales[row];
+      const float* p_main = partial.data() + row * n;
+      const float* p_res = partial.data() + (m + row) * n;
+      float* out_row = request.output.data() + row * n;
+
+      for (int64_t col = 0; col < n; ++col) {
+        const float sb = scale_b_ptr ? scale_b_ptr[col] : 1.0f;
+        out_row[col] = sa * sb * (p_main[col] + p_res[col] * (1.0f / 254.0f));
+      }
+    }
+
+    return nullptr;
+  }
+
+  OrtStatus* Attention(const TelumAttentionRequest& request) noexcept override {
+    if (!supports_attention_) {
+      const std::string msg = "zDNN backend cannot execute Attention: " + reason_;
+      return api_.CreateStatus(ORT_FAIL, msg.c_str());
+    }
+
+    const int64_t b = request.batch_size;
+    const int64_t h = request.num_heads;
+    const int64_t sq = request.seq_len_q;
+    const int64_t skv = request.seq_len_kv;
+    const int64_t d = request.head_dim;
+
+    OwnedZTensor z_q(&zdnn_), z_k(&zdnn_), z_v(&zdnn_), z_s(&zdnn_), z_prob(&zdnn_), z_out(&zdnn_);
+    const uint32_t q_dims[] = {static_cast<uint32_t>(b * h), static_cast<uint32_t>(sq), static_cast<uint32_t>(d)};
+    const uint32_t kv_dims[] = {static_cast<uint32_t>(b * h), static_cast<uint32_t>(skv), static_cast<uint32_t>(d)};
+    const uint32_t score_dims[] = {static_cast<uint32_t>(b * h), static_cast<uint32_t>(sq), static_cast<uint32_t>(skv)};
+    const uint32_t out_dims[] = {static_cast<uint32_t>(b * h), static_cast<uint32_t>(sq), static_cast<uint32_t>(d)};
+
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(q_dims, 3), z_q));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(kv_dims, 3), z_k));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(kv_dims, 3), z_v));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(score_dims, 3), z_s));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(score_dims, 3), z_prob));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(out_dims, 3), z_out));
+
+    z_q.ztensor.is_transformed = false;
+    z_k.ztensor.is_transformed = false;
+    z_v.ztensor.is_transformed = false;
+
+    // Apply scale to Q input
+    std::vector<float> scaled_q(request.q.size());
+    for (size_t i = 0; i < request.q.size(); ++i) {
+      scaled_q[i] = request.q[i] * request.scale;
+    }
+
+    zdnn_.transform_ztensor(&z_q.ztensor, scaled_q.data());
+    zdnn_.transform_ztensor(&z_k.ztensor, request.k.data());
+    zdnn_.transform_ztensor(&z_v.ztensor, request.v.data());
+
+    const uint32_t bias_k_dims[] = {static_cast<uint32_t>(b * h), static_cast<uint32_t>(skv)};
+    std::vector<float> zero_bias_k(static_cast<size_t>(b * h * skv), 0.0f);
+    OwnedZTensor z_bias_k(&zdnn_);
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout2DS, gsl::span<const uint32_t>(bias_k_dims, 2), z_bias_k));
+    z_bias_k.ztensor.is_transformed = false;
+    zdnn_.transform_ztensor(&z_bias_k.ztensor, zero_bias_k.data());
+
+    // Q * K^T
+    int st = zdnn_.matmul_transpose_op(&z_q.ztensor, &z_k.ztensor, &z_bias_k.ztensor, false, true, kMatmulOpAddition, &z_s.ztensor);
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_matmul_transpose_op(Q*K^T) failed");
+
+    // Add Mask if present
+    if (request.has_mask && !request.mask.empty()) {
+      OwnedZTensor z_mask(&zdnn_);
+      RETURN_IF_ERROR(InitTensor(kZdnnLayout3DS, gsl::span<const uint32_t>(score_dims, 3), z_mask));
+      z_mask.ztensor.is_transformed = false;
+      zdnn_.transform_ztensor(&z_mask.ztensor, request.mask.data());
+      zdnn_.add(&z_s.ztensor, &z_mask.ztensor, &z_prob.ztensor);
+      zdnn_.softmax(&z_prob.ztensor, nullptr, kSoftmaxActNone, &z_s.ztensor);
+    } else {
+      zdnn_.softmax(&z_s.ztensor, nullptr, kSoftmaxActNone, &z_prob.ztensor);
+    }
+
+    const uint32_t bias_v_dims[] = {static_cast<uint32_t>(b * h), static_cast<uint32_t>(d)};
+    std::vector<float> zero_bias_v(static_cast<size_t>(b * h * d), 0.0f);
+    OwnedZTensor z_bias_v(&zdnn_);
+    RETURN_IF_ERROR(InitTensor(kZdnnLayout2DS, gsl::span<const uint32_t>(bias_v_dims, 2), z_bias_v));
+    z_bias_v.ztensor.is_transformed = false;
+    zdnn_.transform_ztensor(&z_bias_v.ztensor, zero_bias_v.data());
+
+    // Prob * V
+    st = zdnn_.matmul_op(request.has_mask ? &z_s.ztensor : &z_prob.ztensor, &z_v.ztensor, &z_bias_v.ztensor, kMatmulOpAddition, &z_out.ztensor);
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_matmul_op(Prob*V) failed");
+
+    st = zdnn_.transform_origtensor(&z_out.ztensor, request.output.data());
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_transform_origtensor(Attention output) failed");
+
+    return nullptr;
+  }
+
+  OrtStatus* Conv2D(const TelumConv2DRequest& request) noexcept override {
+    if (!supports_conv2d_) {
+      const std::string msg = "zDNN backend cannot execute Conv2D: " + reason_;
+      return api_.CreateStatus(ORT_FAIL, msg.c_str());
+    }
+
+    OwnedZTensor z_in(&zdnn_), z_k(&zdnn_), z_bias(&zdnn_), z_out(&zdnn_);
+    const uint32_t in_dims[] = {static_cast<uint32_t>(request.input_shape[0]),
+                                static_cast<uint32_t>(request.input_shape[1]),
+                                static_cast<uint32_t>(request.input_shape[2]),
+                                static_cast<uint32_t>(request.input_shape[3])};
+    const uint32_t k_dims[] = {static_cast<uint32_t>(request.kernel_shape[0]),
+                               static_cast<uint32_t>(request.kernel_shape[1]),
+                               static_cast<uint32_t>(request.kernel_shape[2]),
+                               static_cast<uint32_t>(request.kernel_shape[3])};
+    const uint32_t out_dims[] = {static_cast<uint32_t>(request.output_shape[0]),
+                                 static_cast<uint32_t>(request.output_shape[1]),
+                                 static_cast<uint32_t>(request.output_shape[2]),
+                                 static_cast<uint32_t>(request.output_shape[3])};
+
+    RETURN_IF_ERROR(InitTensor(kZdnnLayoutNhwc, gsl::span<const uint32_t>(in_dims, 4), z_in));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayoutHwck, gsl::span<const uint32_t>(k_dims, 4), z_k));
+    RETURN_IF_ERROR(InitTensor1D(out_dims[3], z_bias));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayoutNhwc, gsl::span<const uint32_t>(out_dims, 4), z_out));
+
+    z_in.ztensor.is_transformed = false;
+    z_k.ztensor.is_transformed = false;
+    z_bias.ztensor.is_transformed = false;
+    z_out.ztensor.is_transformed = false;
+
+    zdnn_.transform_ztensor(&z_in.ztensor, request.input.data());
+    zdnn_.transform_ztensor(&z_k.ztensor, request.kernel.data());
+
+    std::vector<float> bias_data(out_dims[3], 0.0f);
+    if (request.has_bias && !request.bias.empty()) {
+      std::copy_n(request.bias.data(), out_dims[3], bias_data.data());
+    }
+    zdnn_.transform_ztensor(&z_bias.ztensor, bias_data.data());
+
+    const int padding = request.same_padding ? 1 : 0;
+    const int act = request.act_relu ? 1 : 0;
+    int st = zdnn_.conv2d(&z_in.ztensor, &z_k.ztensor, &z_bias.ztensor,
+                          padding, request.stride_h, request.stride_w,
+                          act, nullptr, &z_out.ztensor);
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_conv2d failed");
+
+    st = zdnn_.transform_origtensor(&z_out.ztensor, request.output.data());
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_transform_origtensor(Conv output) failed");
+
+    return nullptr;
+  }
+
+  OrtStatus* Pool2D(const TelumPool2DRequest& request) noexcept override {
+    const bool is_max = request.is_max_pool;
+    if ((is_max && !supports_maxpool_) || (!is_max && !supports_avgpool_)) {
+      const std::string msg = "zDNN backend cannot execute Pool2D: " + reason_;
+      return api_.CreateStatus(ORT_FAIL, msg.c_str());
+    }
+
+    OwnedZTensor z_in(&zdnn_), z_out(&zdnn_);
+    const uint32_t in_dims[] = {static_cast<uint32_t>(request.input_shape[0]),
+                                static_cast<uint32_t>(request.input_shape[1]),
+                                static_cast<uint32_t>(request.input_shape[2]),
+                                static_cast<uint32_t>(request.input_shape[3])};
+    const uint32_t out_dims[] = {static_cast<uint32_t>(request.output_shape[0]),
+                                 static_cast<uint32_t>(request.output_shape[1]),
+                                 static_cast<uint32_t>(request.output_shape[2]),
+                                 static_cast<uint32_t>(request.output_shape[3])};
+
+    RETURN_IF_ERROR(InitTensor(kZdnnLayoutNhwc, gsl::span<const uint32_t>(in_dims, 4), z_in));
+    RETURN_IF_ERROR(InitTensor(kZdnnLayoutNhwc, gsl::span<const uint32_t>(out_dims, 4), z_out));
+
+    z_in.ztensor.is_transformed = false;
+    z_out.ztensor.is_transformed = false;
+
+    zdnn_.transform_ztensor(&z_in.ztensor, request.input.data());
+
+    const int padding = request.same_padding ? 1 : 0;
+    int st = is_max ? zdnn_.maxpool2d(&z_in.ztensor, padding, request.kernel_h, request.kernel_w, request.stride_h, request.stride_w, &z_out.ztensor)
+                    : zdnn_.avgpool2d(&z_in.ztensor, padding, request.kernel_h, request.kernel_w, request.stride_h, request.stride_w, &z_out.ztensor);
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn pool2d failed");
+
+    st = zdnn_.transform_origtensor(&z_out.ztensor, request.output.data());
+    if (st != kZdnnOk) return api_.CreateStatus(ORT_FAIL, "zdnn_transform_origtensor(Pool output) failed");
+
+    return nullptr;
   }
 
  private:
@@ -1593,6 +2052,13 @@ class ZdnnTelumBackend final : public TelumBackend {
   bool supports_softmax_{false};
   bool supports_layernorm_{false};
   bool supports_matmul_{false};
+  bool supports_quantized_matmul_{false};
+  bool supports_conv2d_{false};
+  bool supports_maxpool_{false};
+  bool supports_avgpool_{false};
+  bool supports_attention_{false};
+  bool has_parmblkformat_0_{false};
+  bool has_parmblkformat_1_{false};
   uint32_t max_dim_idx_size_{0};
   std::string reason_;
 };
@@ -1611,6 +2077,7 @@ void RegisterTelumBackendFactory(TelumBackendFactoryFn factory_fn) {
 }
 
 std::unique_ptr<TelumBackend> CreateTelumBackend(const OrtApi& api, const TelumBackendConfig& config) {
+  Ort::InitApi(&api);
   telum_profile::ScopedEvent profile{telum_profile::Event::kCreateTelumBackend};
   TelumBackendFactoryFn factory_fn = ExternalBackendFactory().load(std::memory_order_acquire);
 

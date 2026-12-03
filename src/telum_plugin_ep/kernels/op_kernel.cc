@@ -2487,6 +2487,12 @@ bool TryGetOpKind(const std::string& op_type, const std::string& domain, OpKind&
   else if (op_type == "Concat") op_kind = OpKind::kConcat;
   else if (op_type == "Gather") op_kind = OpKind::kGather;
   else if (op_type == "Slice") op_kind = OpKind::kSlice;
+  else if (op_type == "Conv") op_kind = OpKind::kConv;
+  else if (op_type == "MaxPool") op_kind = OpKind::kMaxPool;
+  else if (op_type == "AveragePool") op_kind = OpKind::kAveragePool;
+  else if (op_type == "Attention" || (op_type == "MultiHeadAttention" && domain == "com.microsoft")) op_kind = OpKind::kAttention;
+  else if (op_type == "MatMulInteger") op_kind = OpKind::kMatMulInteger;
+  else if (op_type == "QLinearMatMul") op_kind = OpKind::kQLinearMatMul;
   else {
     op_kind = OpKind::kUnknown;
     return false;
@@ -2525,6 +2531,12 @@ std::string OpKindToString(OpKind op_kind) {
     case OpKind::kConcat: return "Concat";
     case OpKind::kGather: return "Gather";
     case OpKind::kSlice: return "Slice";
+    case OpKind::kConv: return "Conv";
+    case OpKind::kMaxPool: return "MaxPool";
+    case OpKind::kAveragePool: return "AveragePool";
+    case OpKind::kAttention: return "Attention";
+    case OpKind::kMatMulInteger: return "MatMulInteger";
+    case OpKind::kQLinearMatMul: return "QLinearMatMul";
     default: return "Unknown";
   }
 }
@@ -2543,6 +2555,12 @@ bool OpUsesNnpaGating(OpKind op_kind) {
     case OpKind::kLayerNormalization:
     case OpKind::kMatMul:
     case OpKind::kGemm:
+    case OpKind::kMatMulInteger:
+    case OpKind::kQLinearMatMul:
+    case OpKind::kAttention:
+    case OpKind::kConv:
+    case OpKind::kMaxPool:
+    case OpKind::kAveragePool:
       return true;
     default:
       return false;

@@ -885,6 +885,60 @@ TelumCapabilityNodeDecision EvaluateTelumCapabilityNode(const OrtApi& ort_api,
       break;
     }
 
+    case telum::OpKind::kMatMulInteger:
+    case telum::OpKind::kQLinearMatMul: {
+      if (inputs.size() < 2 || outputs.size() != 1) {
+        return reject_constraint("Quantized MatMul requires at least 2 inputs and 1 output");
+      }
+      auto a_shape = GetTensorShape(inputs[0]);
+      auto b_shape = GetTensorShape(inputs[1]);
+      if (!a_shape.has_value() || !b_shape.has_value() || !IsStaticShape(*a_shape) || !IsStaticShape(*b_shape)) {
+        return reject_shape("Quantized MatMul requires static shapes");
+      }
+      if (a_shape->size() < 2 || b_shape->size() < 2) {
+        return reject_constraint("Quantized MatMul requires rank >= 2");
+      }
+      break;
+    }
+
+    case telum::OpKind::kAttention: {
+      if (inputs.size() < 3 || outputs.size() < 1) {
+        return reject_constraint("Attention requires at least 3 inputs (Q, K, V)");
+      }
+      auto q_shape = GetTensorShape(inputs[0]);
+      if (!q_shape.has_value() || !IsStaticShape(*q_shape) || q_shape->size() < 3) {
+        return reject_shape("Attention requires static rank >= 3 input Q");
+      }
+      break;
+    }
+
+    case telum::OpKind::kConv: {
+      if (inputs.size() < 2 || outputs.size() != 1) {
+        return reject_constraint("Conv requires at least 2 inputs and 1 output");
+      }
+      auto in_shape = GetTensorShape(inputs[0]);
+      auto k_shape = GetTensorShape(inputs[1]);
+      if (!in_shape.has_value() || !k_shape.has_value() || !IsStaticShape(*in_shape) || !IsStaticShape(*k_shape)) {
+        return reject_shape("Conv requires static input shapes");
+      }
+      if (in_shape->size() != 4 || k_shape->size() != 4) {
+        return reject_constraint("Conv requires 4D tensors");
+      }
+      break;
+    }
+
+    case telum::OpKind::kMaxPool:
+    case telum::OpKind::kAveragePool: {
+      if (inputs.size() < 1 || outputs.size() != 1) {
+        return reject_constraint("Pool requires 1 input and 1 output");
+      }
+      auto in_shape = GetTensorShape(inputs[0]);
+      if (!in_shape.has_value() || !IsStaticShape(*in_shape) || in_shape->size() != 4) {
+        return reject_shape("Pool requires static 4D input");
+      }
+      break;
+    }
+
     default:
       return reject_constraint("Unhandled op in capability policy");
   }

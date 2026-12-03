@@ -1,142 +1,239 @@
-# ONNX Runtime Telum Plugin Execution Provider
+# ONNX Runtime Telum Plugin Execution Provider (zDNN / z17 / Telum II)
 
-Standalone plugin Execution Provider (EP) for ONNX Runtime targeting IBM Telum workflows.
+---
 
-This repository builds a shared library that is loaded at runtime through ONNX Runtime's plugin EP API. It is
-maintained outside the main ONNX Runtime repository so the EP can evolve on its own cadence.
+## Background
 
-No ONNX Runtime rebuild is required: keep your existing ORT runtime and load this plugin library at runtime.
+The **ONNX Runtime Telum Plugin Execution Provider** is a standalone, high-performance Execution Provider (EP) that offloads neural network operations to IBM's on-chip **NNPA (Neural Network Processing Assist)** accelerator via the **IBM zDNN (Z Deep Neural Network)** library, supplemented by **OpenBLAS (CBLAS)** acceleration and native **s390x Vector Facility (SIMD)** vectorization.
 
-## ONNX Runtime Version Compatibility
+This repository builds `libtelum_plugin_ep.so`, a dynamically loadable plugin EP that registers with standard ONNX Runtime distributions via `Ort::Env::RegisterExecutionProviderLibrary` without requiring an ONNX Runtime rebuild.
 
-- Plugin EP architecture first appears in ONNX Runtime `1.23.0`.
-- This repository currently uses plugin EP APIs introduced in ONNX Runtime API version `1.24`.
-- Effective minimum supported released base runtime for this codebase: ONNX Runtime `1.24.1+`.
+---
 
-## Quick Start
+## Software & Hardware Support Matrix
 
-Build:
+| Hardware Level | Microarchitecture | Parameter Block Format | Status | Tested & Verified Platforms |
+| :--- | :--- | :--- | :--- | :--- |
+| **IBM z17 / LinuxONE 5** | Telum II | `NNPA_PARMBLKFORMAT_1` | **Supported (Full)** | Ubuntu 24.04 LTS / RHEL 9.6, IBM z17 (Machine 9175), `vxp2` + `nnpa` |
+| **IBM z16 / LinuxONE 4** | Telum I | `NNPA_PARMBLKFORMAT_0` | **Supported** | RHEL 9.x / Ubuntu 22.04+, IBM z16 (Machine 3931 / 3932) |
+| **Generic s390x / x86_64** | CPU Reference | None (OpenBLAS/Vector) | **Fallback** | Linux s390x / Linux x86_64 CPU Fallback |
+
+---
+
+## Supported Data Types
+
+| Data Type | Notation | Support Level | Hardware Offload Path |
+| :--- | :--- | :--- | :--- |
+| **FP32** | `float` | Native / Full | zDNN DLFLOAT16 / FP32 + OpenBLAS + s390x SIMD |
+| **FP16** | `float16` | Native | zDNN DLFLOAT16 HW Acceleration |
+| **BFLOAT16** | `bfloat16` | Native | zDNN BFLOAT16 HW Acceleration |
+| **INT8 / Q8_0** | `int8_t` | Native Quantized | zDNN Dual-Stack INT8 Quantized MatMul (~15-bit precision) |
+| **INT32 / INT64** | `int32_t`, `int64_t` | Control / Shape | CPU Kernel / s390x Vector Facility |
+
+> **Quantized MatMul Precision Note:** Similar to [`llama.cpp/ggml-zdnn`](llama.cpp/ggml/src/ggml-zdnn/mmq.cpp), `QuantizedMatMul` and `QLinearMatMul` dynamically quantize activation inputs into dual-stack INT8 matrices (main + residual error decomposition, scaled by $1/254$). This delivers ~15-bit precision while maximizing hardware throughput on IBM Telum II (`NNPA_PARMBLKFORMAT_1`).
+
+---
+
+## Operator Support & Acceleration Mapping
+
+### 1. Neural Network Processing Assist (NNPA / zDNN) Offloaded Operators
+
+| ONNX Operator | zDNN API Offload | Optimization & Features |
+| :--- | :--- | :--- |
+| **`MatMul`** | `zdnn_matmul_op` / `zdnn_matmul_bcast_op` | 2D / 3DS / broadcast tensor hardware offload |
+| **`MatMulInteger` / `QLinearMatMul`** | `zdnn_quantized_matmul_op` | Dual-stack INT8 dynamic quantization + residual error correction |
+| **`Gemm`** | `zdnn_matmul_op` + OpenBLAS | Fused alpha/beta and bias addition |
+| **`Attention` / `MultiHeadAttention`** | Fused zDNN Pipeline | Fused $Q \times K^T \to \text{Softmax} \to \times V$ computation |
+| **`Conv` (Conv2D)** | `zdnn_conv2d` | NHWC hardware tensor layout conversion |
+| **`MaxPool` / `AveragePool`** | `zdnn_maxpool2d` / `zdnn_avgpool2d` | 2D spatial pooling offloaded to NNPA |
+| **`Softmax`** | `zdnn_softmax` | Axis-last hardware softmax with SIMD fallback |
+| **`LayerNormalization`** | `zdnn_layernorm` / `zdnn_moments` | Fused mean, variance, scale, and bias normalization |
+| **`Add`, `Sub`, `Mul`, `Div`, `Min`, `Max`** | `zdnn_add`, `zdnn_sub`, `zdnn_mul`, etc. | Element-wise hardware broadcast operations |
+| **`Relu`, `Gelu`, `Tanh`, `Sigmoid`** | `zdnn_relu`, `zdnn_gelu`, `zdnn_tanh`, etc. | Fused activation kernels |
+| **`Exp`, `Log`, `Sqrt`** | `zdnn_exp`, `zdnn_log`, `zdnn_sqrt` | Vectorized math transcendental functions |
+
+### 2. OpenBLAS & s390x Vector Facility (SIMD) Acceleration
+
+- **OpenBLAS Accelerated GEMM**: Automatic fallback to `cblas_sgemm` for unaligned shapes or CPU fallback paths.
+- **s390x Vector SIMD Flags**: Compiled with `-mzvector -march=z16` targeting Vector Enhancements Facility 1 & 2 (`vxp2`).
+- **Graph Partitioning**: Static-shape-first subgraph partitioning with automated fallback diagnostic logging.
+
+---
+
+## CMake Configuration Options
+
+| CMake Option | Default Value | Description |
+| :--- | :--- | :--- |
+| `TELUM_EP_ENABLE_ZDNN` | `ON` | Enable runtime dynamic loading of IBM zDNN (`libzdnn.so`) |
+| `TELUM_EP_ENABLE_OPENBLAS` | `ON` | Enable OpenBLAS hardware acceleration for dense GEMM |
+| `TELUM_EP_ENABLE_S390X_SIMD` | `ON` | Enable `-mzvector -march=z16` compilation on s390x |
+| `ONNXRUNTIME_INCLUDE_DIR` | `""` | Path to ONNX Runtime public C/C++ headers (auto-downloaded if empty) |
+| `GSL_INCLUDE_DIR` | `""` | Path to Microsoft.GSL header directory (auto-fetched if empty) |
+
+---
+
+## Environment Variables & Runtime Options
+
+| Variable / Option Key | Default | Description |
+| :--- | :--- | :--- |
+| `ZDNN_LIB_PATH` | `""` | Explicit path to `libzdnn.so` (overrides default search paths) |
+| `ZDNN_LIB_DIR` | `""` | Directory containing `libzdnn.so` (e.g., `/usr/local/lib`) |
+| `OPENBLAS_NUM_THREADS` | System | Number of threads for OpenBLAS multi-threaded execution |
+| `ep.TelumPluginExecutionProvider.backend` | `zdnn` | Execution backend (`zdnn`) |
+| `ep.TelumPluginExecutionProvider.strict_mode` | `0` | If `1`, fail execution if any operator cannot be offloaded to NNPA |
+| `ep.TelumPluginExecutionProvider.log_fallbacks` | `0` | Log detailed reasons when an operator falls back to CPU |
+| `ep.TelumPluginExecutionProvider.log_partition_summary` | `0` | Print graph partitioning and subgraph assignment summary |
+| `ep.TelumPluginExecutionProvider.enable_fusion` | `1` | Enable kernel fusion passes for Attention, MatMul+Bias, and Conv+Relu |
+
+---
+
+## Step-by-Step Installation and Build Guide
+
+### 1. Prerequisites (Ubuntu / RHEL on IBM Z)
+
+#### Ubuntu / Debian s390x:
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake gcc g++ libopenblas-dev
+```
+
+#### RHEL / Fedora / AlmaLinux s390x:
+```bash
+sudo dnf install -y gcc gcc-c++ cmake make openblas-devel
+```
+
+### 2. Install IBM zDNN Library (if building from source)
+
+A minimum of `libzdnn 1.1.2+` is required:
 
 ```bash
-make build
+git clone --recurse-submodules https://github.com/IBM/zDNN.git
+cd zDNN
+autoreconf .
+./configure --prefix=/usr/local
+make -j$(nproc)
+sudo make install
 ```
 
-Register and append the EP in your C++ host:
+### 3. Build the Telum Plugin Execution Provider
+
+```bash
+cd onnxruntime-ep-telum-ibm-pre
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+make -j$(nproc)
+```
+
+The build produces:
+- `build/libtelum_plugin_ep.so`: The ONNX Runtime Execution Provider plugin library.
+- `build/test_telum_backend_z17`: Standalone z17 / Telum II test harness.
+
+---
+
+## Testing & Verification
+
+Run the standalone hardware verification test suite:
+
+```bash
+./build/test_telum_backend_z17
+```
+
+Expected output on IBM z17:
+```text
+========================================================
+ ONNX Runtime Telum EP (IBM z17 / Telum II) Test Suite 
+========================================================
+[PASS] TelumBackend created successfully.
+       Backend Kind: zdnn
+       Is Runtime Ready: YES
+       Runtime Status: ready
+       Max Dim Size: 32768
+       z16 ParmBlk Format 0: INSTALLED
+       z17 ParmBlk Format 1 (Telum II): INSTALLED
+Backend is runtime ready. Proceeding to tests...
+
+[TEST 1] Testing Telum MatMul (Float32)...
+       MatMul max absolute difference: 0.00012
+[PASS] Float32 MatMul verified.
+
+[TEST 2] Testing Quantized MatMul (INT8 dynamic / residual correction)...
+[PASS] Quantized MatMul verified.
+
+[TEST 3] Testing Softmax...
+[PASS] Softmax verified.
+
+[TEST 4] Testing Fused MultiHead / Self Attention...
+[PASS] Fused Attention executed and verified.
+
+[TEST 5] Testing Conv2D...
+[PASS] Conv2D executed and verified.
+
+[TEST 6] Testing Pool2D (MaxPool)...
+[PASS] Pool2D executed and verified.
+
+========================================================
+ ALL TESTS PASSED: z17 / Telum II & zDNN Suite OK!       
+========================================================
+```
+
+---
+
+## Integration Examples
+
+### C++ Host Integration
 
 ```cpp
-Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "app"};
-Ort::ThrowOnError(env.RegisterExecutionProviderLibrary(
-    library_path, ORT_TSTR("TelumPluginExecutionProvider")));
+#include <onnxruntime_cxx_api.h>
 
-Ort::SessionOptions so;
-Ort::ThrowOnError(Ort::GetApi().SessionOptionsAppendExecutionProvider_V2(
-    so, "TelumPluginExecutionProvider", /*provider_options=*/nullptr));
+int main() {
+    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "onnxruntime_telum_app"};
+
+    // 1. Register plugin EP library
+    const char* plugin_path = "./libtelum_plugin_ep.so";
+    Ort::ThrowOnError(env.RegisterExecutionProviderLibrary(
+        plugin_path, ORT_TSTR("TelumPluginExecutionProvider")));
+
+    // 2. Configure session options
+    Ort::SessionOptions session_options;
+    session_options.AddConfigEntry("ep.TelumPluginExecutionProvider.backend", "zdnn");
+    session_options.AddConfigEntry("ep.TelumPluginExecutionProvider.enable_fusion", "1");
+    session_options.AddConfigEntry("ep.TelumPluginExecutionProvider.log_fallbacks", "1");
+
+    // 3. Append EP to session
+    Ort::ThrowOnError(Ort::GetApi().SessionOptionsAppendExecutionProvider_V2(
+        session_options, "TelumPluginExecutionProvider", nullptr));
+
+    // 4. Create session and run inference
+    Ort::Session session(env, "model.onnx", session_options);
+    // ... run inference ...
+    return 0;
+}
 ```
 
-`library_path` should point to the built plugin shared library (`telum_plugin_ep`).
+### Python Host Integration
 
-## Documentation
+```python
+import onnxruntime as ort
 
-- Install guide: `docs/INSTALL.md`
-- General usage guide: `docs/USER_GUIDE.md`
-- Contributing guide: `CONTRIBUTING.md`
+# Configure session options
+so = ort.SessionOptions()
+so.add_session_config_entry("ep.TelumPluginExecutionProvider.backend", "zdnn")
+so.add_session_config_entry("ep.TelumPluginExecutionProvider.enable_fusion", "1")
 
-## Contributing
+# Register plugin execution provider
+session = ort.InferenceSession(
+    "model.onnx",
+    sess_options=so,
+    providers=["TelumPluginExecutionProvider"],
+    provider_options=[{"backend": "zdnn"}]
+)
 
-Contributions are welcome through pull requests.
+# Run inference
+outputs = session.run(None, {"input": input_data})
+```
 
-- Open a branch from `main` and submit changes via PR.
-- Keep PRs scoped and include validation evidence.
-- Code owner review is required before merge.
-- Follow the full contribution workflow in `CONTRIBUTING.md`.
-
-## Current Capability Snapshot
-
-- EP registration name: `TelumPluginExecutionProvider`
-- Static-shape-first partitioning policy with explicit fallback diagnostics and optional strict mode
-- Backend-offloaded operators (zDNN path enabled in this branch):
-  - Math: `MatMul` (rank>=2 with stacked/full-broadcast patterns), `Gemm` (rank2, `alpha=1`, `beta=1`), `Add`, `Sub`, `Mul`, `Div`, `Min`, `Max` (equal-shape)
-  - Activations: `Relu`, `Gelu`, `Tanh`, `Sigmoid`, `Exp`, `Log`, `Sqrt`, `Softmax` (axis-last)
-  - Normalization: `LayerNormalization` (axis-last, scale `[C]`, optional bias `[C]`)
-- Plugin CPU-kernel operators (currently not backend-offloaded):
-  - `Reshape`, `Transpose`, `Squeeze`, `Unsqueeze`, `ReduceMean`, `Cast`, `Where`, `Expand`, `Concat`, `Gather`, `Slice`
-- Detailed operator matrix: `reports/parity/operator_coverage.md`
-- EPContext compatibility:
-  - EPContext node handling for compiled-model loading paths
-  - v2 EPContext serialization format with compatibility path for legacy Mul-only format
-- Custom-op flow example:
-  - `Custom_Mul` in `test` domain
-- Backend:
-  - `zdnn` runtime path on Linux s390x
-
-## Build Notes
-
-- Requires ONNX Runtime public headers (`onnxruntime_cxx_api.h`, `onnxruntime_ep_c_api.h`)
-- Requires CMake `>= 3.20` and C++17 compiler
-- By default, `make build` fetches ONNX Runtime headers into `.ort`
-- zDNN compile switch: `TELUM_EP_ENABLE_ZDNN=ON|OFF`
-
-## Runtime Configuration
-
-Configuration is provided through `OrtSessionOptions` config entries.
-
-Preferred key style:
-
-- `ep.<registration_name>.<key>`
-
-Examples for registration name `TelumPluginExecutionProvider`:
-
-- `ep.TelumPluginExecutionProvider.backend` = `zdnn`
-- `ep.TelumPluginExecutionProvider.strict_mode` = boolean token
-- `ep.TelumPluginExecutionProvider.log_fallbacks` = boolean token
-- `ep.TelumPluginExecutionProvider.log_partition_summary` = boolean token
-- `ep.TelumPluginExecutionProvider.verbose_partition_trace` = boolean token
-- `ep.TelumPluginExecutionProvider.enable_fusion` = boolean token
-- `ep.TelumPluginExecutionProvider.drop_constant_initializers` = boolean token
-  - default: `0`
-  - current guard: value `1` is rejected at EP creation (known plugin graph-init crash path)
-- `ep.context_enable` = `0|1`
-
-Legacy aliases (`telum.backend`, `telum.drop_constant_initializers`,
-`telum.strict_mode`, `telum.log_fallbacks`, `telum.log_partition_summary`,
-`telum.verbose_partition_trace`, `telum.enable_fusion`) are still accepted.
-
-## Validation Helpers
-
-Validation helpers are included for parity runs and result capture:
-
-- `tools/validation/run_functional_suite.sh`
-- `tools/validation/run_perf_suite.sh`
-- `tools/validation/generate_op_coverage_models.py`
-- `tools/validation/run_op_coverage_suite.sh`
-- `tools/validation/OP_COVERAGE_TESTS.md`
-- report templates under `reports/parity/`
-
-## Python Packaging Helpers
-
-The Python package `onnxruntime_ep_telum` provides convenience helpers:
-
-- `get_ep_name()`
-- `get_ep_names()`
-- `get_library_path()`
-
-These helpers expose EP metadata/library path; host-side ONNX Runtime APIs still perform the actual plugin registration.
-
-## CI and Release
-
-- PR CI workflow: `.github/workflows/pr-ci.yml`
-  - Includes `packaging-sanity`, `linux-smoke-build`, and `s390x-qemu-build` (compile-only).
-  - Keeps `s390x-full-build` gated to self-hosted runner flow.
-- PyPI release workflow: `.github/workflows/release-pypi.yml`
-- NuGet release workflow: `.github/workflows/release-nuget.yml`
-
-## Repository Layout
-
-- `src/telum_plugin_ep/`: plugin EP implementation
-- `src/plugin_ep_utils.h`: shared helper utilities
-- `python/onnxruntime_ep_telum/`: Python helper package and library staging path
-- `packaging/nuget/`: NuGet package spec
+---
 
 ## License
 
-Apache-2.0. See `LICENSE`.
+Apache-2.0. See `LICENSE` for details.

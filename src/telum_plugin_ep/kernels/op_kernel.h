@@ -45,6 +45,12 @@ enum class OpKind : uint8_t {
   kConcat,
   kGather,
   kSlice,
+  kConv,
+  kMaxPool,
+  kAveragePool,
+  kAttention,
+  kMatMulInteger,
+  kQLinearMatMul,
 };
 
 struct TensorInitializer {
